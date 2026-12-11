@@ -1,75 +1,86 @@
-
-
 # riscv-mlp-accelerator
 
-**fixed-point quantized MLP accelerator (Vitis HLS) integrated with a RISC-V core over AXI-Lite.**
+**RISC-V hardware extension and MLP accelerator for real-time network anomaly detection at the edge.**
 
-![HLS](https://img.shields.io/badge/HLS-Vitis-blue) ![ISA](https://img.shields.io/badge/ISA-RV32I-green) ![FPGA](https://img.shields.io/badge/FPGA-Xilinx-orange) ![License](https://img.shields.io/badge/license-MIT-lightgrey)
+![HLS](https://img.shields.io/badge/HLS-Vitis%202022.2-blue)
+![ISA](https://img.shields.io/badge/ISA-RV32I%20%2B%20custom-green)
+![FPGA](https://img.shields.io/badge/FPGA-Artix--7%20xc7a100t-orange)
+![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
-A pruned and quantized multilayer perceptron inference accelerator, designed in C++/Vitis HLS, exported as RTL, and attached to a pipelined RV32I core as a memory-mapped peripheral. Based on the techniques in *"An Efficient and Low-Power MLP Accelerator Supporting Structured Pruning, Sparse Activations and Asymmetric Quantization"* (Lin, Chang, Huang, NYCU, AICAS 2021).
+A pruned, fixed-point MLP inference accelerator built in C++/Vitis HLS and tightly coupled to a 5-stage pipelined RV32I core through custom instructions (opcode `0x7B`). The CPU streams network-flow features to the accelerator and gets back a traffic class (benign vs. anomaly) in about a hundred cycles, with no bus-protocol overhead.
 
+Team capstone, B.Tech ECE, PES University. Guide: Dr. Rajeshwari B.
+Team: Aarush Anand, Pari Dwivedi, Pooja M B, Pratham U N.
 
 ---
 
 ## Highlights
 
-- **Network:** 17 → 32 → 16 → 10 MLP (10-class classification)
-- **Structured pruning:** 50% structural pruning on L1 (64→32) and L2 (32→16)
-- **Quantization:** fixed-point (`ap_fixed`, rounding + saturation enabled)
-- **HLS-to-RTL flow:** Vitis HLS → synthesizable RTL → Vivado
-- **SoC integration:** AXI-Lite register-mapped peripheral on a RISC-V memory bus, with a C driver
-- **Verification:** C simulation, C/RTL co-simulation, and hardware-vs-software accuracy checks
-- **Architectural extension (documented):** custom `mlpu.*` RISC-V instructions for tightly coupled offload
-
----
-
-## Results
-
-| Stage | Accuracy | Notes |
-|---|---|---|
-| FP32 baseline | 95% | Dense model |
-| + 50% structured pruning | 93% | L1: 64→32, L2: 32→16 |
-| + fixed-point quantization | 92% | `ap_fixed<W,I,AP_RND,AP_SAT>` |
-
-| Metric | Value |
-|---|---|
-| Latency (cycles) | `TODO` |
-| Clock (MHz) | `TODO` |
-| LUT / FF / DSP / BRAM | `TODO` |
-| Power (W) | `TODO` |
+- **Tightly coupled custom instructions** on reserved opcode `0x7B`: `mlpu.invoke`, `mlpu.result`, `mlpu.status`
+- **Memory-mapped adapter (`mlp_accel`)** with its own feature and weight memories; weights are loaded once, then inference is repeated
+- **Non-blocking invoke + stalling result**: `mlpu.invoke` starts the IP and lets the CPU keep running; `mlpu.result` stalls only Fetch/Decode (`MLPUStall`) until the class is ready
+- **HLS MLP IP** (`mlp_inference_top`), fixed-point Q8.8 data path with rounding + saturation
+- **Verified at three levels**: HLS C-sim/co-sim, standalone RTL sim with real samples, and full CPU+IP simulation in Vivado xsim
+- **Implemented on Artix-7 xc7a100t**, timing met at 100 MHz
 
 ---
 
 ## Architecture
 
 ```
-            +-------------------+        AXI-Lite        +----------------------+
-            |   RISC-V (RV32I)  | <--------------------> |   MLP Accelerator    |
-            |  5-stage pipeline |    control / status    |   (Vitis HLS IP)     |
-            +---------+---------+                        |  L1 -> L2 -> L3      |
-                      |                                  +----------+-----------+
-                      |  memory bus                                 |
-                +-----v------+                              +-------v-------+
-                |  Data/Inst |                              | Weights (ROM) |
-                |   Memory   |                              | Biases        |
-                +------------+                              +---------------+
+            +---------------------------- RISC-V core (RV32I, 5-stage) ----------------------------+
+            |  IF -> ID -> EX -> MEM -> WB        hazard.sv: forwarding, load-use, MLPUStall        |
+            +-------------------+-----------------------------------------------------------------+
+                                | mlpu.invoke / mlpu.result / mlpu.status (opcode 0x7B)
+                         +------v-------+
+                         |mlpu_controller|
+                         +------+-------+
+                                | memory-mapped interface
+                         +------v-------+       +-------------------------+
+                         |  mlp_accel   | <---> |  HLS MLP IP             |
+                         | feature mem  |       |  mlp_inference_top      |
+                         | weight mem   |       |  L1 -> L2 -> L3         |
+                         | config regs  |       +-------------------------+
+                         +--------------+
 ```
 
-**Control flow:** software writes input data and sets `ap_start` via memory-mapped registers; the accelerator asserts `ap_done` (optionally raising an interrupt); software reads back the result / predicted class.
+### Custom instructions
 
-### Register map
+| Instruction | Behaviour |
+| ----------- | --------- |
+| `mlpu.invoke rd, imm, rs` | Starts an inference, non-blocking, returns a handle in `rd` |
+| `mlpu.result rd, rs` | Blocks (stalls F/D, never flushes EX) until the predicted class is ready |
+| `mlpu.status rd` | Reports accelerator progress |
 
-| Offset | Register | Description |
-|---|---|---|
-| `0x00` | `CTRL` | start / done / idle |
-| `0x10` | `INPUT` | input buffer |
-| `0x20` | `OUTPUT` | output / result buffer |
+### Why no AXI
 
-> Update offsets to match your generated `xmlp_hw.h`.
+AXI-Lite needs a register transaction per input and output word, which adds roughly 90+ cycles of protocol overhead for a design whose compute takes about 100 cycles. The problem statement asks for low-latency, tightly coupled inference, so the final design uses a dedicated scratchpad plus custom instructions. An AXI version of the IP was also exported for a latency comparison.
 
-### Custom instruction extension (documented, optional)
+---
 
-An alternative tightly coupled interface using a custom opcode with `mlpu.config_input`, `mlpu.config_weight`, `mlpu.config_output`, `mlpu.invoke`, `mlpu.result`, `mlpu.status`, and `mlpu.argmax`. The shipped integration uses the simpler AXI-Lite peripheral path; the ISA extension spec lives in [`docs/isa_extension.md`](docs/isa_extension.md).
+## Network and datasets
+
+| Dataset | Topology (in-h1-h2-out) |
+| ------- | ----------------------- |
+| NICA (deployed) | 60-32-16-10, `active_count` = 41 |
+| CICIDS2017 | 77-64-32-14 |
+| NSL-KDD | binary and multiclass |
+
+The synthesized maximum of the IP is 128-64-32-64. For the deployed model, one of the 10 classes is benign and all others are reported as **ANOMALY**.
+
+---
+
+## Results
+
+| Check | Result |
+| ----- | ------ |
+| Standalone `mlp_accel` + final IP, 479 real samples | 479/479 match the QAT reference, 467/479 match labels |
+| CPU + IP sim, one sample per class | 10/10 PASS |
+| Cycles, first inference (includes one-time weight load) | `TODO: confirm final figure` (about 1.4k to 16.7k depending on IP version and memory size) |
+| Cycles, later inferences | about 84 to 118 (`TODO: confirm for final IP`) |
+| Clock | 100 MHz, timing met |
+| Utilization (xc7a100t) | about 20% LUTs (`TODO: add FF / DSP / BRAM`) |
+| Power | `TODO` |
 
 ---
 
@@ -77,78 +88,49 @@ An alternative tightly coupled interface using a custom opcode with `mlpu.config
 
 ```
 riscv-mlp-accelerator/
-├── hls/                # Vitis HLS sources
-│   ├── mlp.cpp
-│   ├── mlp.h
-│   ├── weights.h       # exported quantized weights/biases
-│   └── mlp_tb.cpp      # C testbench
-├── rtl/                # SystemVerilog wrapper + RISC-V core
-├── sw/                 # C driver and demo program
-├── python/             # training, pruning, quantization, export scripts
-├── vivado/             # block design / constraints / build scripts
-├── docs/               # diagrams, ISA extension spec, report
+├── hls/            # Vitis HLS sources: mlp_core.cpp, mlp_config.h, weights.h, testbench
+├── rtl/            # RISC-V pipeline (top, riscv, controller, datapath, hazard, maindec, imem, dmem)
+│                   #   + mlpu_controller.sv, mlp_accel.sv
+├── ip/             # exported HLS IP RTL (mlp_inference_top, no-AXI and AXI versions)
+├── sim/            # Vivado testbenches + .mem programs (tb_single_flow, multi-flow, mlp_real.mem)
+├── sw/             # firmware / assembly demo programs
+├── python/         # training, pruning, QAT, fixed-point reference model, mem generation
+├── docs/           # block diagram, ISA extension, report, poster
 └── README.md
 ```
-
-
 
 ---
 
 ## Getting started
 
-### Prerequisites
+**Prerequisites:** Vitis HLS 2022.2, Vivado, Python 3 with `numpy`, `torch`, `pandas`.
 
-- Vitis HLS / Vivado (`TODO: version`)
-- Python 3.x with `numpy`, `torch` (or your framework)
-- RISC-V GCC toolchain (`riscv32-unknown-elf-gcc`)
-
-### 1. Train, prune, quantize, export weights
-
-```bash
-cd python
-python train.py
-python prune.py
-python quantize.py        # writes hls/weights.h
-```
-
-### 2. Run HLS (C sim, synthesis, co-sim, export)
-
-```bash
-cd hls
-vitis_hls -f run_hls.tcl
-```
-
-### 3. Build the SoC in Vivado
-
-```bash
-cd vivado
-vivado -mode batch -source build.tcl
-```
-
-### 4. Build and run the software
-
-```bash
-cd sw
-make
-```
+1. **Train, quantize, export weights** (`python/`, Colab notebook works too). Set `torch.manual_seed(42)` and `np.random.seed(42)` for reproducibility.
+2. **Run HLS** in `hls/`: C simulation, synthesis, C/RTL co-sim, export RTL.
+3. **Simulate the CPU + IP** in Vivado: add `rtl/`, `ip/`, and a testbench from `sim/`, load the `.mem` program, run behavioral simulation.
+4. **Live single-flow demo**: generate `mlp_demo.mem` from a chosen flow, run `tb_single_flow.sv`; the testbench prints NORMAL or ANOMALY.
 
 ---
 
-## Design notes
+## Design notes and lessons
 
-- **Quantization:** rounding and saturation (`AP_RND`, `AP_SAT`) are enabled on the fixed-point type, and requantization is handled per layer to avoid overflow/clipping mismatches between software and hardware.
-- **Pruning:** structured pruning keeps the datapath dense and regular, which maps cleanly to HLS pipelining.
-- **Co-simulation:** `m_axi` ports need an explicit `depth` for C/RTL co-sim to pass.
-- **Integration choice:** moved from a custom-instruction interface to a memory-mapped AXI-Lite peripheral for easier integration with off-the-shelf RISC-V cores, and kept the ISA extension as a documented design.
+- **`AP_SAT` is mandatory.** Without saturation, `ap_fixed` wraps silently on overflow and activations collapse. Always use `ap_fixed<W,I,AP_RND,AP_SAT>`.
+- **Validate an integer forward pass** that matches the HLS logic before locking weights; float accuracy does not guarantee hardware accuracy.
+- **Simulation is not verification.** Synthesis caught missing weight ROM files and a register-file multi-driver problem that simulation hid.
+- **`MLPUStall` must not flush Execute**, otherwise the waiting `mlpu.result` is lost.
+- **Watch for duplicate HLS files** (`mlp_config.h`, `weights.h`, `mlp_core.cpp`) in different project folders; confirm which copy the compiler actually uses.
+- **Testbench end-of-program detection** must wait for the last `mlpu.result` to complete.
 
 ---
 
 ## Roadmap
 
+- [ ] Simulate the AXI version for the AXI vs. no-AXI latency comparison
+- [ ] Multi-flow testbench reporting anomaly/normal per flow
+- [ ] FF / DSP / BRAM and power numbers from implementation
 - [ ] Activation-sparsity power gating
-- [ ] Asymmetric quantization (per the base paper)
-- [ ] Timing / power report on target FPGA
-- [ ] Demo video / waveform screenshots
+- [ ] Asymmetric quantization
+- [ ] Waveform screenshots and demo video
 
 ---
 
@@ -156,7 +138,10 @@ make
 
 Lin, Chang, Huang, *An Efficient and Low-Power MLP Accelerator Supporting Structured Pruning, Sparse Activations and Asymmetric Quantization*, IEEE AICAS 2021.
 
+## Authors
 
-## Author
+Aarush Anand, Pari Dwivedi, Pooja M B, Pratham U N.
 
-**Pari Dwivedi** ([@paridwivedi29](https://github.com/paridwivedi29)) · [LinkedIn](https://linkedin.com/in/your-handle)
+## License
+
+MIT
